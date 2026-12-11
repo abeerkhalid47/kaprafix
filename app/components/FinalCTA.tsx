@@ -1,10 +1,10 @@
 'use client';
 import { useCart } from '@/context/CartContext';
-import type { ShopifyProduct } from '@/lib/shopify';
-import { formatPrice } from '@/lib/shopify';
+import type { StoreProduct } from '@/lib/types';
+import { formatPKR } from '@/lib/types';
 
 interface FinalCTAProps {
-  product: ShopifyProduct;
+  product: StoreProduct;
   isProductPage?: boolean;
 }
 
@@ -15,18 +15,23 @@ export default function FinalCTA({ product, isProductPage = true }: FinalCTAProp
   return (
     <section className="final-cta">
       <div className="container">
-        <p className="label" style={{ color: 'rgba(255,255,255,.5)', marginBottom: 12 }}>Limited Stock Available</p>
+        <p className="label" style={{ color: 'rgba(255,255,255,.5)', marginBottom: 12 }}>
+          Limited Stock Available
+        </p>
         <h2 className="display">Still Thinking?</h2>
-        <p>Join thousands of happy customers across Pakistan who fixed their clothes in minutes — without a single stitch.</p>
-        {variant && (
-          isProductPage ? (
+        <p>
+          Join thousands of happy customers across Pakistan who fixed their clothes in minutes —
+          without a single stitch.
+        </p>
+        {variant &&
+          (isProductPage ? (
             <button
               id="final-cta-btn"
               className="btn btn-accent"
-              onClick={() => addItem(variant.id, 1)}
+              onClick={() => addItem(variant.id, 1, product)}
               disabled={isLoading || !variant.availableForSale}
             >
-              {isLoading ? 'Adding…' : `Order Now — ${formatPrice(variant.price)}`}
+              {isLoading ? 'Adding…' : `Order Now — ${formatPKR(variant.price)}`}
             </button>
           ) : (
             <a
@@ -35,11 +40,19 @@ export default function FinalCTA({ product, isProductPage = true }: FinalCTAProp
               className="btn btn-accent"
               style={{ display: 'inline-flex' }}
             >
-              Order Now — {formatPrice(variant.price)}
+              Order Now — {formatPKR(variant.price)}
             </a>
-          )
-        )}
-        <div className="final-cta__badges" style={{ marginTop: 24, display: 'flex', justifyContent: 'center', gap: 24, flexWrap: 'wrap' }}>
+          ))}
+        <div
+          className="final-cta__badges"
+          style={{
+            marginTop: 24,
+            display: 'flex',
+            justifyContent: 'center',
+            gap: 24,
+            flexWrap: 'wrap',
+          }}
+        >
           <span style={{ color: 'rgba(255,255,255,.6)', fontSize: 13 }}>✓ Cash on Delivery</span>
           <span style={{ color: 'rgba(255,255,255,.6)', fontSize: 13 }}>✓ 3–5 Day Delivery</span>
           <span style={{ color: 'rgba(255,255,255,.6)', fontSize: 13 }}>✓ Quality Guaranteed</span>

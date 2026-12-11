@@ -2,7 +2,7 @@
 
 import { useState, useEffect } from 'react';
 import Image from 'next/image';
-import type { ShopifyProduct } from '@/lib/shopify';
+import type { StoreProduct } from '@/lib/types';
 import { motion, AnimatePresence, Variants } from 'framer-motion';
 
 const TAPE_IMAGES = [
@@ -45,7 +45,7 @@ const slideVariants = {
   }
 };
 
-export default function HomeHero({ product }: { product: ShopifyProduct }) {
+export default function HomeHero({ product }: { product: StoreProduct }) {
   const [currentIndex, setCurrentIndex] = useState(0);
 
   useEffect(() => {

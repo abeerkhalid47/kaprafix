@@ -1,7 +1,7 @@
 'use client';
 import Image from 'next/image';
 import { useCart } from '@/context/CartContext';
-import { formatPrice } from '@/lib/shopify';
+import { formatPKR } from '@/lib/types';
 
 export default function CartDrawer() {
   const { cart, isOpen, isLoading, closeCart, updateItem, removeItem, checkout } = useCart();
@@ -76,7 +76,7 @@ export default function CartDrawer() {
                       <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
                     </button>
                   </div>
-                  <div className="cart-luxury-line__price">{formatPrice(line.merchandise.price)}</div>
+                  <div className="cart-luxury-line__price">{formatPKR(parseFloat(line.merchandise.price.amount) || 0)}</div>
                   <div className="cart-luxury-line__actions">
                     <div className="cart-luxury-qty">
                       <button
@@ -112,7 +112,7 @@ export default function CartDrawer() {
             </div>
             <div className="cart-drawer-luxury__total">
               <span>Subtotal</span>
-              <span>{formatPrice(cart.totalAmount)}</span>
+              <span>{formatPKR(parseFloat(cart.totalAmount.amount) || 0)}</span>
             </div>
             <button
               id="checkout-btn"

@@ -5,7 +5,8 @@ import Image from 'next/image';
 import { motion, AnimatePresence } from 'framer-motion';
 import { useCart } from '@/context/CartContext';
 import { trackTikTokEvent } from '@/lib/tiktok';
-import { type ShopifyProduct, formatPrice, getDiscountPercent } from '@/lib/shopify';
+import type { StoreProduct } from '@/lib/types';
+import { formatPKR, getDiscountPercent } from '@/lib/types';
 
 import { Minus, Plus, ShoppingBag, ChevronDown } from 'lucide-react';
 
@@ -24,33 +25,32 @@ const ACCORDIONS = [
   }
 ];
 
-export default function Hero({ product }: { product: ShopifyProduct }) {
+export default function Hero({ product }: { product: StoreProduct }) {
   const [qty, setQty] = useState(1);
   const [openDrawer, setOpenDrawer] = useState<number | null>(null);
   const { addItem, isLoading } = useCart();
 
   const [selectedVariantId, setSelectedVariantId] = useState(
-    product.variants[0]?.id || 'mock-variant-pack-1'
+    product.variants[0]?.id || 'kfx-pack-1'
   );
 
   const variant = product.variants.find((v) => v.id === selectedVariantId) || product.variants[0];
 
   const [mainImageIndex, setMainImageIndex] = useState(0);
 
- async function handleAddToCart() {
-  if (!variant) return;
+  async function handleAddToCart() {
+    if (!variant) return;
+    await addItem(variant.id, qty, product);
 
-  await addItem(variant.id, qty);
-
-  trackTikTokEvent('AddToCart', {
-    content_type: 'product',
-    content_ids: [variant.id],
-    description: product.title,
-    quantity: qty,
-    value: parseFloat(variant.price.amount) * qty,
-    currency: variant.price.currencyCode || 'PKR',
-  });
-}
+    trackTikTokEvent('AddToCart', {
+      content_type: 'product',
+      content_ids: [variant.id],
+      description: product.title,
+      quantity: qty,
+      value: variant.price * qty,
+      currency: 'PKR',
+    });
+  }
 
   const handleDecrease = () => setQty((prev) => Math.max(1, prev - 1));
   const handleIncrease = () => setQty((prev) => prev + 1);
@@ -90,7 +90,7 @@ export default function Hero({ product }: { product: ShopifyProduct }) {
               <div className="product-gallery-thumbnails">
                 {product.images.map((img, idx) => (
                   <button
-                    key={img.id || idx}
+                    key={img.publicId || img.url || idx}
                     type="button"
                     className={`product-gallery-thumb ${idx === mainImageIndex ? 'active' : ''}`}
                     onClick={() => setMainImageIndex(idx)}
@@ -118,12 +118,12 @@ export default function Hero({ product }: { product: ShopifyProduct }) {
               {/* Price Details */}
               <div className="product-catalog-price-row">
                 <div className="product-catalog-prices">
-                  <span className="price-tag-large">{variant ? formatPrice(variant.price) : 'Rs. 999'}</span>
+                  <span className="price-tag-large">{variant ? formatPKR(variant.price) : 'Rs. 999'}</span>
                   {variant?.compareAtPrice && (
-                    <span className="price-tag-orig-large">{formatPrice(variant.compareAtPrice)}</span>
+                    <span className="price-tag-orig-large">{formatPKR(variant.compareAtPrice)}</span>
                   )}
                 </div>
-                {variant && getDiscountPercent(variant.price, variant.compareAtPrice) && (
+                {variant && getDiscountPercent(variant.price, variant.compareAtPrice) > 0 && (
                   <span className="discount-tag">
                     Save {getDiscountPercent(variant.price, variant.compareAtPrice)}%
                   </span>
@@ -167,7 +167,7 @@ export default function Hero({ product }: { product: ShopifyProduct }) {
                           <div className="bundle-option-title">
                             {v.title}
                           </div>
-                          {discount && (
+                          {discount > 0 && (
                             <div className="bundle-option-discount">
                               Save {discount}%
                             </div>
@@ -177,11 +177,11 @@ export default function Hero({ product }: { product: ShopifyProduct }) {
 
                       <div className="bundle-option-right">
                         <div className="bundle-option-price">
-                          {formatPrice(v.price)}
+                          {formatPKR(v.price)}
                         </div>
                         {v.compareAtPrice && (
                           <div className="bundle-option-compare-price">
-                            {formatPrice(v.compareAtPrice)}
+                            {formatPKR(v.compareAtPrice)}
                           </div>
                         )}
                       </div>

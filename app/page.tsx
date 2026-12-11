@@ -1,4 +1,4 @@
-import { getProduct } from '@/lib/shopify';
+import { getPublicProduct } from '@/lib/products';
 import AnnouncementBar from './components/AnnouncementBar';
 import Navbar from './components/Navbar';
 import HomeHero from './components/HomeHero';
@@ -11,8 +11,10 @@ import FinalCTA from './components/FinalCTA';
 import Footer from './components/Footer';
 import CartDrawer from './components/CartDrawer';
 
+export const dynamic = 'force-dynamic';
+
 export default async function HomePage() {
-  const product = await getProduct();
+  const product = await getPublicProduct();
 
   return (
     <>

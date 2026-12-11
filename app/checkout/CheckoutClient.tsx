@@ -5,7 +5,8 @@ import Image from 'next/image';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { useCart } from '@/context/CartContext';
-import { type ShopifyProduct, formatPrice, getDiscountPercent } from '@/lib/shopify';
+import type { PaymentMethodConfig, StoreProduct, StoreSettings } from '@/lib/types';
+import { formatPKR, getDiscountPercent } from '@/lib/types';
 import { trackInitiateCheckout, trackAddPaymentInfo } from '@/lib/pixel';
 import { trackTikTokEvent } from '@/lib/tiktok';
 import { 
@@ -38,10 +39,11 @@ const PROVINCES = [
 ];
 
 interface CheckoutClientProps {
-  product: ShopifyProduct;
+  product: StoreProduct;
+  initialSettings: StoreSettings;
 }
 
-export default function CheckoutClient({ product }: CheckoutClientProps) {
+export default function CheckoutClient({ product, initialSettings }: CheckoutClientProps) {
   const router = useRouter();
   const { cart, clearCart } = useCart();
 
@@ -58,8 +60,44 @@ export default function CheckoutClient({ product }: CheckoutClientProps) {
     note: '',
   });
 
-  // Payment Method State: 'bank_transfer' (Rs. 80 delivery) or 'cod' (Rs. 200 delivery)
-  const [paymentMethod, setPaymentMethod] = useState<'bank_transfer' | 'cod'>('bank_transfer');
+  const [settings, setSettings] = useState<StoreSettings>(initialSettings);
+
+  useEffect(() => {
+    fetch('/api/settings')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (data && Array.isArray(data.paymentMethods)) {
+          setSettings((prev) => ({
+            ...prev,
+            storeName: data.storeName || prev.storeName,
+            deliveryFee: typeof data.deliveryFee === 'number' ? data.deliveryFee : prev.deliveryFee,
+            freeShippingThreshold:
+              typeof data.freeShippingThreshold === 'number'
+                ? data.freeShippingThreshold
+                : prev.freeShippingThreshold,
+            paymentMethods: data.paymentMethods,
+          }));
+        }
+      })
+      .catch(() => {});
+  }, []);
+
+  const enabledMethods = useMemo(() => {
+    const active = settings.paymentMethods.filter((m) => m.enabled);
+    return active.length > 0 ? active : settings.paymentMethods;
+  }, [settings.paymentMethods]);
+
+  const [paymentMethod, setPaymentMethod] = useState<PaymentMethodConfig['id']>(
+    () =>
+      initialSettings.paymentMethods.find((m) => m.enabled && m.id === 'bank_transfer')?.id ||
+      initialSettings.paymentMethods.find((m) => m.enabled)?.id ||
+      'cod'
+  );
+
+  const selectedMethod = useMemo(
+    () => enabledMethods.find((m) => m.id === paymentMethod) || enabledMethods[0],
+    [enabledMethods, paymentMethod]
+  );
   const [copiedField, setCopiedField] = useState<string | null>(null);
 
   // Receipt Screenshot Upload State
@@ -72,7 +110,7 @@ export default function CheckoutClient({ product }: CheckoutClientProps) {
 
   // Direct checkout fallback variant (if cart is empty)
   const [fallbackVariantId, setFallbackVariantId] = useState<string>(
-    product.variants[1]?.id || product.variants[0]?.id || 'mock-variant-pack-3'
+    product.variants[1]?.id || product.variants[0]?.id || 'kfx-pack-3'
   );
   const [fallbackQty, setFallbackQty] = useState(1);
 
@@ -100,7 +138,7 @@ export default function CheckoutClient({ product }: CheckoutClientProps) {
 
     const selectedVar =
       product.variants.find((v) => v.id === fallbackVariantId) || product.variants[0];
-    const priceNum = selectedVar ? parseFloat(selectedVar.price.amount) : 999;
+    const priceNum = selectedVar ? Number(selectedVar.price) : 999;
 
     return [
       {
@@ -109,18 +147,25 @@ export default function CheckoutClient({ product }: CheckoutClientProps) {
         variantTitle: selectedVar?.title || 'Selected Package',
         quantity: fallbackQty,
         price: priceNum,
-        currency: selectedVar?.price.currencyCode || 'PKR',
+        currency: 'PKR',
         imageUrl: product.images[0]?.url || '/images/product-1.png',
       },
     ];
   }, [hasCartItems, cart, product, fallbackVariantId, fallbackQty]);
 
-  // Subtotal & Total: Bank Transfer = Rs. 80, COD = Rs. 200
+  // Subtotal & Total linked with selected Payment Method & Free Shipping Threshold
   const subtotal = useMemo(() => {
     return checkoutItems.reduce((sum, item) => sum + item.price * item.quantity, 0);
   }, [checkoutItems]);
 
-  const shippingCost = paymentMethod === 'bank_transfer' ? 80 : 200;
+  const methodFee =
+    typeof selectedMethod?.fee === 'number' && selectedMethod.fee >= 0
+      ? selectedMethod.fee
+      : settings.deliveryFee;
+  const shippingCost =
+    settings.freeShippingThreshold > 0 && subtotal >= settings.freeShippingThreshold
+      ? 0
+      : methodFee;
   const totalAmount = subtotal + shippingCost;
 
   // Fire InitiateCheckout on Mount
@@ -157,43 +202,20 @@ export default function CheckoutClient({ product }: CheckoutClientProps) {
     }
   };
 
-  const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     setReceiptError(null);
     const file = e.target.files?.[0];
     if (!file) return;
 
-    if (file.size > 10 * 1024 * 1024) {
-      setReceiptError('Screenshot file size must be under 10MB.');
+    if (file.size > 8 * 1024 * 1024) {
+      setReceiptError('Screenshot file size must be under 8MB.');
       return;
     }
 
     setReceiptFile(file);
     const localUrl = URL.createObjectURL(file);
     setReceiptPreview(localUrl);
-
-    // Automatically upload to server
-    setIsUploadingReceipt(true);
-    try {
-      const uploadFormData = new FormData();
-      uploadFormData.append('file', file);
-
-      const res = await fetch('/api/upload-receipt', {
-        method: 'POST',
-        body: uploadFormData,
-      });
-
-      const data = await res.json();
-      if (res.ok && data.url) {
-        setUploadedReceiptUrl(data.url);
-      } else {
-        throw new Error(data.error || 'Failed to upload screenshot');
-      }
-    } catch (err: any) {
-      console.warn('Screenshot upload background error:', err);
-      // Keep local preview, will retry or fallback upon order placement
-    } finally {
-      setIsUploadingReceipt(false);
-    }
+    setUploadedReceiptUrl(localUrl);
   };
 
   const handleRemoveReceipt = () => {
@@ -225,7 +247,7 @@ export default function CheckoutClient({ product }: CheckoutClientProps) {
         })),
         value: totalAmount,
         currency: 'PKR',
-        payment_type: paymentMethod === 'bank_transfer' ? 'Direct Bank Transfer' : 'Cash on Delivery',
+        payment_type: selectedMethod?.label || 'Cash on Delivery',
         userData: {
           ph: formData.phone,
           em: formData.email,
@@ -270,18 +292,16 @@ export default function CheckoutClient({ product }: CheckoutClientProps) {
       return;
     }
 
-    // Bank transfer proof validation: STRICTLY REQUIRED FOR ONLINE PAYMENT
-    if (paymentMethod === 'bank_transfer') {
-      if (!receiptFile && !uploadedReceiptUrl) {
-        setReceiptError('Payment screenshot is strictly required when paying online. Please upload your transfer slip/receipt.');
-        setFormError('Please attach your payment screenshot below to complete your order.');
-        const uploadBox = document.getElementById('receipt-upload-box');
-        uploadBox?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-        setTimeout(() => {
-          fileInputRef.current?.click();
-        }, 300);
-        return;
-      }
+    // Non-COD payment proof validation
+    if (paymentMethod !== 'cod' && !receiptFile) {
+      setReceiptError('Payment screenshot is strictly required when paying online. Please upload your transfer slip/receipt.');
+      setFormError('Please attach your payment screenshot below to complete your order.');
+      const uploadBox = document.getElementById('receipt-upload-box');
+      uploadBox?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      setTimeout(() => {
+        fileInputRef.current?.click();
+      }, 300);
+      return;
     }
 
     // Ensure AddPaymentInfo is tracked before order dispatch
@@ -297,7 +317,7 @@ export default function CheckoutClient({ product }: CheckoutClientProps) {
         })),
         value: totalAmount,
         currency: 'PKR',
-        payment_type: paymentMethod === 'bank_transfer' ? 'Direct Bank Transfer' : 'Cash on Delivery',
+        payment_type: selectedMethod?.label || 'Cash on Delivery',
         userData: {
           ph: cleanPhone,
           em: formData.email.trim(),
@@ -316,33 +336,10 @@ export default function CheckoutClient({ product }: CheckoutClientProps) {
       const firstName = formData.firstName.trim();
       const lastName = formData.lastName.trim();
 
-      // If Bank Transfer and receipt hasn't finished uploading yet, upload now
-      let finalReceiptUrl = uploadedReceiptUrl;
-      if (paymentMethod === 'bank_transfer' && !finalReceiptUrl && receiptFile) {
-        const uploadFormData = new FormData();
-        uploadFormData.append('file', receiptFile);
-        const upRes = await fetch('/api/upload-receipt', {
-          method: 'POST',
-          body: uploadFormData,
-        });
-        const upData = await upRes.json();
-        if (upRes.ok && upData.url) {
-          finalReceiptUrl = upData.url;
-        } else {
-          throw new Error(upData.error || 'Failed to upload screenshot. Please try again.');
-        }
-      }
-
-      if (paymentMethod === 'bank_transfer' && !finalReceiptUrl) {
-        setReceiptError('Receipt screenshot is required. Please attach your payment screenshot.');
-        setFormError('Receipt image is required for online bank transfer. Please attach your screenshot.');
-        setIsSubmitting(false);
-        return;
-      }
-
-      const defaultNote = paymentMethod === 'bank_transfer'
-        ? 'Direct Bank Transfer (Meezan Bank - Abeer Khalid)'
-        : 'Cash on Delivery (Website Order)';
+      const defaultNote =
+        paymentMethod !== 'cod'
+          ? `${selectedMethod?.label || 'Online Payment'}${selectedMethod?.bankName ? ` (${selectedMethod.bankName})` : ''}`
+          : 'Cash on Delivery (Website Order)';
 
       const payload = {
         customer: {
@@ -361,23 +358,28 @@ export default function CheckoutClient({ product }: CheckoutClientProps) {
           zip: formData.postalCode.trim(),
           country: 'Pakistan',
         },
-        lineItems: checkoutItems.map((item) => ({
+        items: checkoutItems.map((item) => ({
           variantId: item.id,
           quantity: item.quantity,
-          price: item.price.toString(),
+          price: item.price,
           title: `${item.title}${item.variantTitle ? ` (${item.variantTitle})` : ''}`,
+          image: item.imageUrl,
         })),
         note: formData.note.trim() ? `${formData.note.trim()} | ${defaultNote}` : defaultNote,
-        totalPrice: totalAmount,
-        paymentMethod,
-        shippingFee: shippingCost,
-        receiptUrl: finalReceiptUrl,
+        paymentMethod: selectedMethod?.label || 'Cash On Delivery (COD)',
+        paymentMethodId: paymentMethod,
+        eventSourceUrl: typeof window !== 'undefined' ? window.location.href : undefined,
       };
 
-      const res = await fetch('/api/order', {
+      const submitForm = new FormData();
+      submitForm.append('payload', JSON.stringify(payload));
+      if (paymentMethod !== 'cod' && receiptFile) {
+        submitForm.append('receipt', receiptFile);
+      }
+
+      const res = await fetch('/api/order/create', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
+        body: submitForm,
       });
 
       const data = await res.json();
@@ -397,11 +399,11 @@ export default function CheckoutClient({ product }: CheckoutClientProps) {
       const orderSummaryData = {
         orderId: data.orderId,
         orderNumber: data.orderNumber,
-        totalPrice: totalAmount,
+        totalPrice: data.totalPrice ?? totalAmount,
         currency: 'PKR',
         paymentMethod: paymentMethod,
-        shippingFee: shippingCost,
-        receiptUrl: finalReceiptUrl,
+        shippingFee: data.shippingFee ?? shippingCost,
+        receiptUrl: data.receiptUrl || null,
         customer: {
           name: `${firstName} ${lastName}`.trim(),
           firstName,
@@ -831,392 +833,493 @@ export default function CheckoutClient({ product }: CheckoutClientProps) {
                 </div>
 
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
-                  
-                  {/* OPTION 1: Bank Transfer (Discounted Delivery Rs. 80) */}
-                  <div 
-                    onClick={() => setPaymentMethod('bank_transfer')}
-                    style={{
-                      borderRadius: '14px',
-                      border: paymentMethod === 'bank_transfer' ? '2px solid #16a34a' : '1px solid var(--border)',
-                      background: paymentMethod === 'bank_transfer' ? '#f0fdf4' : '#fafafa',
-                      padding: '16px',
-                      cursor: 'pointer',
-                      transition: 'all 0.2s ease',
-                    }}
-                  >
-                    <div style={{ display: 'flex', alignItems: 'flex-start', gap: '12px' }}>
-                      <div style={{
-                        width: '20px',
-                        height: '20px',
-                        borderRadius: '50%',
-                        border: paymentMethod === 'bank_transfer' ? '6px solid #16a34a' : '2px solid #cbd5e1',
-                        background: '#fff',
-                        marginTop: '3px',
-                        flexShrink: 0,
-                      }} />
+                  {enabledMethods.map((method) => {
+                    const isSelected = paymentMethod === method.id;
+                    const isOnline = method.id !== 'cod';
+                    const methodFeeValue =
+                      settings.freeShippingThreshold > 0 && subtotal >= settings.freeShippingThreshold
+                        ? 0
+                        : typeof method.fee === 'number'
+                        ? method.fee
+                        : settings.deliveryFee;
 
-                      <div style={{ flex: 1 }}>
-                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '6px' }}>
-                          <span style={{ fontWeight: 700, fontSize: '15px', color: '#1e293b', display: 'flex', alignItems: 'center', gap: '6px' }}>
-                            <Building2 size={17} color="#16a34a" />
-                            Direct Bank Transfer (Advance)
-                          </span>
-                          <span style={{
-                            fontSize: '11px',
-                            fontWeight: 700,
-                            background: '#16a34a',
-                            color: '#fff',
-                            padding: '3px 9px',
-                            borderRadius: '20px',
-                            display: 'inline-flex',
-                            alignItems: 'center',
-                            gap: '4px',
-                            textTransform: 'uppercase',
-                            letterSpacing: '0.04em',
-                          }}>
-                            <Sparkles size={11} /> Delivery Rs. 80 only (Save Rs. 120!)
-                          </span>
-                        </div>
-                        <p style={{ fontSize: '13px', color: '#475569', marginTop: '6px', lineHeight: 1.4 }}>
-                          Transfer Rs. {totalAmount.toLocaleString()} directly via any bank app, Easypaisa, JazzCash, SadaPay or NayaPay. Delivery fee is discounted from <span style={{ textDecoration: 'line-through' }}>Rs. 200</span> to <strong>Rs. 80</strong>!
-                        </p>
-                      </div>
-                    </div>
-
-                    {/* Expanded Bank Account Details & Screenshot Uploader */}
-                    {paymentMethod === 'bank_transfer' && (
-                      <div 
-                        onClick={(e) => e.stopPropagation()}
+                    return (
+                      <div
+                        key={method.id}
+                        onClick={() => setPaymentMethod(method.id)}
                         style={{
-                          marginTop: '16px',
-                          paddingTop: '16px',
-                          borderTop: '1px solid #bbf7d0',
+                          borderRadius: '14px',
+                          border: isSelected
+                            ? isOnline
+                              ? '2px solid #16a34a'
+                              : '2px solid var(--accent)'
+                            : '1px solid var(--border)',
+                          background: isSelected
+                            ? isOnline
+                              ? '#f0fdf4'
+                              : 'var(--accent-light)'
+                            : '#fafafa',
+                          padding: '16px',
+                          cursor: 'pointer',
+                          transition: 'all 0.2s ease',
                         }}
                       >
-                        {/* Bank Details Card */}
-                        <div style={{
-                          background: '#ffffff',
-                          border: '1px solid #86efac',
-                          borderRadius: '12px',
-                          padding: '16px',
-                          boxShadow: '0 2px 6px rgba(22, 163, 74, 0.08)',
-                        }}>
-                          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '12px', borderBottom: '1px dashed #dcfce7', paddingBottom: '8px' }}>
-                            <span style={{ fontSize: '13px', fontWeight: 800, color: '#166534', letterSpacing: '0.02em', textTransform: 'uppercase' }}>
-                              🏦 Meezan Bank Limited
-                            </span>
-                            <span style={{ fontSize: '12px', color: '#15803d', fontWeight: 600 }}>
-                              Amount: <strong>Rs. {totalAmount.toLocaleString()}</strong>
-                            </span>
-                          </div>
-
-                          <div style={{ display: 'flex', flexDirection: 'column', gap: '10px', fontSize: '13px' }}>
-                            {/* Account Title */}
-                            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', background: '#f8fafc', padding: '8px 12px', borderRadius: '8px', border: '1px solid #e2e8f0' }}>
-                              <div>
-                                <span style={{ color: '#64748b', fontSize: '11px', display: 'block', textTransform: 'uppercase', fontWeight: 600 }}>Account Title</span>
-                                <strong style={{ color: '#0f172a', fontSize: '14px' }}>ABEER KHALID</strong>
-                              </div>
-                              <button
-                                type="button"
-                                onClick={() => handleCopy('ABEER KHALID', 'title')}
-                                style={{
-                                  display: 'inline-flex',
-                                  alignItems: 'center',
-                                  gap: '4px',
-                                  padding: '5px 10px',
-                                  borderRadius: '6px',
-                                  border: '1px solid #cbd5e1',
-                                  background: '#fff',
-                                  fontSize: '12px',
-                                  fontWeight: 600,
-                                  color: copiedField === 'title' ? '#16a34a' : '#475569',
-                                  cursor: 'pointer',
-                                }}
-                              >
-                                {copiedField === 'title' ? <Check size={14} /> : <Copy size={14} />}
-                                {copiedField === 'title' ? 'Copied!' : 'Copy'}
-                              </button>
-                            </div>
-
-                            {/* Account Number */}
-                            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', background: '#f8fafc', padding: '8px 12px', borderRadius: '8px', border: '1px solid #e2e8f0' }}>
-                              <div>
-                                <span style={{ color: '#64748b', fontSize: '11px', display: 'block', textTransform: 'uppercase', fontWeight: 600 }}>Account Number</span>
-                                <strong style={{ color: '#0f172a', fontSize: '14px', letterSpacing: '0.03em' }}>00300115740934</strong>
-                              </div>
-                              <button
-                                type="button"
-                                onClick={() => handleCopy('00300115740934', 'accountNumber')}
-                                style={{
-                                  display: 'inline-flex',
-                                  alignItems: 'center',
-                                  gap: '4px',
-                                  padding: '5px 10px',
-                                  borderRadius: '6px',
-                                  border: '1px solid #cbd5e1',
-                                  background: '#fff',
-                                  fontSize: '12px',
-                                  fontWeight: 600,
-                                  color: copiedField === 'accountNumber' ? '#16a34a' : '#475569',
-                                  cursor: 'pointer',
-                                }}
-                              >
-                                {copiedField === 'accountNumber' ? <Check size={14} /> : <Copy size={14} />}
-                                {copiedField === 'accountNumber' ? 'Copied!' : 'Copy'}
-                              </button>
-                            </div>
-
-                            {/* IBAN */}
-                            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', background: '#f8fafc', padding: '8px 12px', borderRadius: '8px', border: '1px solid #e2e8f0' }}>
-                              <div>
-                                <span style={{ color: '#64748b', fontSize: '11px', display: 'block', textTransform: 'uppercase', fontWeight: 600 }}>IBAN</span>
-                                <strong style={{ color: '#0f172a', fontSize: '13px', letterSpacing: '0.02em', wordBreak: 'break-all' }}>PK68MEZN0000300115740934</strong>
-                              </div>
-                              <button
-                                type="button"
-                                onClick={() => handleCopy('PK68MEZN0000300115740934', 'iban')}
-                                style={{
-                                  display: 'inline-flex',
-                                  alignItems: 'center',
-                                  gap: '4px',
-                                  padding: '5px 10px',
-                                  borderRadius: '6px',
-                                  border: '1px solid #cbd5e1',
-                                  background: '#fff',
-                                  fontSize: '12px',
-                                  fontWeight: 600,
-                                  color: copiedField === 'iban' ? '#16a34a' : '#475569',
-                                  cursor: 'pointer',
-                                }}
-                              >
-                                {copiedField === 'iban' ? <Check size={14} /> : <Copy size={14} />}
-                                {copiedField === 'iban' ? 'Copied!' : 'Copy'}
-                              </button>
-                            </div>
-                          </div>
-                        </div>
-
-                        {/* Screenshot Upload Dropzone (Strictly Required) */}
-                        <div id="receipt-upload-box" style={{ marginTop: '16px' }}>
-                          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '8px', flexWrap: 'wrap', gap: '6px' }}>
-                            <label style={{ display: 'block', fontSize: '13px', fontWeight: 700, color: receiptError ? '#dc2626' : '#166534' }}>
-                              Payment Screenshot / Receipt <span style={{ color: '#dc2626' }}>* (Strictly Required)</span>
-                            </label>
-                            <span style={{
-                              fontSize: '11px',
-                              fontWeight: 700,
-                              background: receiptError ? '#fee2e2' : '#dcfce7',
-                              color: receiptError ? '#dc2626' : '#15803d',
-                              padding: '2px 8px',
-                              borderRadius: '12px',
-                              border: receiptError ? '1px solid #fca5a5' : '1px solid #bbf7d0',
-                            }}>
-                              {receiptError ? '⚠️ Receipt Missing' : 'Required for Bank Transfer'}
-                            </span>
-                          </div>
-
-                          <input
-                            ref={fileInputRef}
-                            type="file"
-                            accept="image/*"
-                            onChange={handleFileChange}
-                            style={{ display: 'none' }}
+                        <div style={{ display: 'flex', alignItems: 'flex-start', gap: '12px' }}>
+                          <div
+                            style={{
+                              width: '20px',
+                              height: '20px',
+                              borderRadius: '50%',
+                              border: isSelected
+                                ? isOnline
+                                  ? '6px solid #16a34a'
+                                  : '6px solid var(--accent)'
+                                : '2px solid #cbd5e1',
+                              background: '#fff',
+                              marginTop: '3px',
+                              flexShrink: 0,
+                            }}
                           />
-
-                          {!receiptPreview ? (
+                          <div style={{ flex: 1 }}>
                             <div
-                              onClick={() => fileInputRef.current?.click()}
                               style={{
-                                border: receiptError ? '2px dashed #ef4444' : '2px dashed #86efac',
-                                borderRadius: '12px',
-                                padding: '22px 16px',
-                                textAlign: 'center',
-                                background: receiptError ? '#fef2f2' : '#ffffff',
-                                cursor: 'pointer',
-                                transition: 'all 0.2s',
-                                boxShadow: receiptError ? '0 0 0 3px rgba(239, 68, 68, 0.15)' : 'none',
+                                display: 'flex',
+                                alignItems: 'center',
+                                justifyContent: 'space-between',
+                                flexWrap: 'wrap',
+                                gap: '6px',
                               }}
                             >
-                              <div style={{
-                                width: '44px',
-                                height: '44px',
-                                borderRadius: '50%',
-                                background: receiptError ? '#fee2e2' : '#dcfce7',
-                                color: receiptError ? '#dc2626' : '#16a34a',
-                                display: 'inline-flex',
-                                alignItems: 'center',
-                                justifyContent: 'center',
-                                marginBottom: '8px',
-                              }}>
-                                <Upload size={22} style={{ margin: 'auto' }} />
-                              </div>
-                              <div style={{ fontSize: '14px', fontWeight: 700, color: receiptError ? '#991b1b' : '#0f172a' }}>
-                                Tap to attach payment screenshot <span style={{ color: '#dc2626' }}>*</span>
-                              </div>
-                              <div style={{ fontSize: '12px', color: receiptError ? '#b91c1c' : '#64748b', marginTop: '4px' }}>
-                                PNG, JPG, or WEBP (Max 10MB) • Upload proof of transfer
-                              </div>
-                            </div>
-                          ) : (
-                            <div style={{
-                              background: '#ffffff',
-                              border: '1px solid #bbf7d0',
-                              borderRadius: '12px',
-                              padding: '12px',
-                              display: 'flex',
-                              alignItems: 'center',
-                              justifyContent: 'space-between',
-                              gap: '12px',
-                            }}>
-                              <div style={{ display: 'flex', alignItems: 'center', gap: '12px', overflow: 'hidden' }}>
-                                <img
-                                  src={receiptPreview}
-                                  alt="Receipt preview"
-                                  style={{
-                                    width: '56px',
-                                    height: '56px',
-                                    objectFit: 'cover',
-                                    borderRadius: '8px',
-                                    border: '1px solid #e2e8f0',
-                                    flexShrink: 0,
-                                  }}
-                                />
-                                <div style={{ minWidth: 0 }}>
-                                  <div style={{
-                                    fontSize: '13px',
-                                    fontWeight: 700,
-                                    color: '#0f172a',
-                                    whiteSpace: 'nowrap',
-                                    overflow: 'hidden',
-                                    textOverflow: 'ellipsis',
-                                  }}>
-                                    {receiptFile?.name || 'receipt-screenshot.jpg'}
-                                  </div>
-                                  <div style={{ fontSize: '11px', marginTop: '2px' }}>
-                                    {isUploadingReceipt ? (
-                                      <span style={{ color: '#d97706', fontWeight: 600 }}>
-                                        Uploading to server...
-                                      </span>
-                                    ) : uploadedReceiptUrl ? (
-                                      <span style={{ color: '#16a34a', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '3px' }}>
-                                        <Check size={12} /> Receipt verified & attached
-                                      </span>
-                                    ) : (
-                                      <span style={{ color: '#16a34a', fontWeight: 600 }}>
-                                        Ready to attach
-                                      </span>
-                                    )}
-                                  </div>
-                                </div>
-                              </div>
-
-                              <button
-                                type="button"
-                                onClick={handleRemoveReceipt}
-                                title="Remove screenshot"
+                              <span
                                 style={{
-                                  background: '#fee2e2',
-                                  border: 'none',
-                                  color: '#dc2626',
-                                  width: '32px',
-                                  height: '32px',
-                                  borderRadius: '50%',
+                                  fontWeight: 700,
+                                  fontSize: '15px',
+                                  color: '#1e293b',
                                   display: 'flex',
                                   alignItems: 'center',
-                                  justifyContent: 'center',
-                                  cursor: 'pointer',
-                                  flexShrink: 0,
+                                  gap: '6px',
                                 }}
                               >
-                                <X size={16} />
-                              </button>
+                                {isOnline && <Building2 size={17} color="#16a34a" />}
+                                {method.label}
+                              </span>
+                              <span
+                                style={{
+                                  fontSize: '11px',
+                                  fontWeight: 700,
+                                  background: isOnline ? '#16a34a' : '#e2e8f0',
+                                  color: isOnline ? '#fff' : '#475569',
+                                  padding: '3px 9px',
+                                  borderRadius: '20px',
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  gap: '4px',
+                                  textTransform: 'uppercase',
+                                  letterSpacing: '0.04em',
+                                }}
+                              >
+                                {isOnline && <Sparkles size={11} />}
+                                {methodFeeValue === 0
+                                  ? 'FREE Delivery'
+                                  : `Delivery Rs. ${methodFeeValue}`}
+                              </span>
                             </div>
-                          )}
-
-                          {receiptError && (
-                            <div style={{
-                              background: '#fef2f2',
-                              border: '1px solid #fecaca',
-                              color: '#991b1b',
-                              padding: '10px 14px',
-                              borderRadius: '8px',
-                              fontSize: '13px',
-                              marginTop: '10px',
-                              display: 'flex',
-                              alignItems: 'center',
-                              gap: '8px',
-                              fontWeight: 600,
-                            }}>
-                              <AlertCircle size={16} style={{ flexShrink: 0 }} />
-                              <span>{receiptError}</span>
-                            </div>
-                          )}
+                            {method.instructions && (
+                              <p
+                                style={{
+                                  fontSize: '13px',
+                                  color: '#475569',
+                                  marginTop: '6px',
+                                  lineHeight: 1.4,
+                                }}
+                              >
+                                {method.instructions}
+                              </p>
+                            )}
+                          </div>
                         </div>
 
-                        {/* WhatsApp bank transfer helper */}
-                        <div style={{ marginTop: '12px', fontSize: '12px', color: '#166534', background: '#dcfce7', padding: '8px 12px', borderRadius: '8px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap' }}>
-                          <span>Need help sending transfer or receipt?</span>
-                          <a
-                            href={`https://wa.me/923177299713?text=${encodeURIComponent(`Assalam-o-Alaikum! I am paying via bank transfer for my Kaprafix order. Amount: Rs. ${totalAmount}`)}`}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            style={{ color: '#15803d', fontWeight: 700, textDecoration: 'underline', display: 'inline-flex', alignItems: 'center', gap: '4px' }}
+                        {isSelected && isOnline && (
+                          <div
+                            onClick={(e) => e.stopPropagation()}
+                            style={{
+                              marginTop: '16px',
+                              paddingTop: '16px',
+                              borderTop: '1px solid #bbf7d0',
+                            }}
                           >
-                            <MessageSquare size={13} /> Message on WhatsApp
-                          </a>
-                        </div>
+                            {(method.bankName || method.accountTitle || method.accountNumber) && (
+                              <div
+                                style={{
+                                  background: '#ffffff',
+                                  border: '1px solid #86efac',
+                                  borderRadius: '12px',
+                                  padding: '16px',
+                                  boxShadow: '0 2px 6px rgba(22, 163, 74, 0.08)',
+                                }}
+                              >
+                                <div
+                                  style={{
+                                    display: 'flex',
+                                    alignItems: 'center',
+                                    justifyContent: 'space-between',
+                                    marginBottom: '12px',
+                                    borderBottom: '1px dashed #dcfce7',
+                                    paddingBottom: '8px',
+                                  }}
+                                >
+                                  <span
+                                    style={{
+                                      fontSize: '13px',
+                                      fontWeight: 800,
+                                      color: '#166534',
+                                      letterSpacing: '0.02em',
+                                      textTransform: 'uppercase',
+                                    }}
+                                  >
+                                    🏦 {method.bankName || method.label}
+                                  </span>
+                                  <span
+                                    style={{
+                                      fontSize: '12px',
+                                      color: '#15803d',
+                                      fontWeight: 600,
+                                    }}
+                                  >
+                                    Amount: <strong>Rs. {totalAmount.toLocaleString()}</strong>
+                                  </span>
+                                </div>
+
+                                <div
+                                  style={{
+                                    display: 'flex',
+                                    flexDirection: 'column',
+                                    gap: '10px',
+                                    fontSize: '13px',
+                                  }}
+                                >
+                                  {method.accountTitle && (
+                                    <div
+                                      style={{
+                                        display: 'flex',
+                                        alignItems: 'center',
+                                        justifyContent: 'space-between',
+                                        background: '#f8fafc',
+                                        padding: '8px 12px',
+                                        borderRadius: '8px',
+                                        border: '1px solid #e2e8f0',
+                                      }}
+                                    >
+                                      <div>
+                                        <span
+                                          style={{
+                                            color: '#64748b',
+                                            fontSize: '11px',
+                                            display: 'block',
+                                            textTransform: 'uppercase',
+                                            fontWeight: 600,
+                                          }}
+                                        >
+                                          Account Title
+                                        </span>
+                                        <strong style={{ color: '#0f172a', fontSize: '14px' }}>
+                                          {method.accountTitle}
+                                        </strong>
+                                      </div>
+                                      <button
+                                        type="button"
+                                        onClick={() => handleCopy(method.accountTitle!, 'title')}
+                                        style={{
+                                          display: 'inline-flex',
+                                          alignItems: 'center',
+                                          gap: '4px',
+                                          padding: '5px 10px',
+                                          borderRadius: '6px',
+                                          border: '1px solid #cbd5e1',
+                                          background: '#fff',
+                                          fontSize: '12px',
+                                          fontWeight: 600,
+                                          color: copiedField === 'title' ? '#16a34a' : '#475569',
+                                          cursor: 'pointer',
+                                        }}
+                                      >
+                                        {copiedField === 'title' ? (
+                                          <Check size={14} />
+                                        ) : (
+                                          <Copy size={14} />
+                                        )}
+                                        {copiedField === 'title' ? 'Copied!' : 'Copy'}
+                                      </button>
+                                    </div>
+                                  )}
+
+                                  {method.accountNumber && (
+                                    <div
+                                      style={{
+                                        display: 'flex',
+                                        alignItems: 'center',
+                                        justifyContent: 'space-between',
+                                        background: '#f8fafc',
+                                        padding: '8px 12px',
+                                        borderRadius: '8px',
+                                        border: '1px solid #e2e8f0',
+                                      }}
+                                    >
+                                      <div>
+                                        <span
+                                          style={{
+                                            color: '#64748b',
+                                            fontSize: '11px',
+                                            display: 'block',
+                                            textTransform: 'uppercase',
+                                            fontWeight: 600,
+                                          }}
+                                        >
+                                          Account Number
+                                        </span>
+                                        <strong
+                                          style={{
+                                            color: '#0f172a',
+                                            fontSize: '14px',
+                                            letterSpacing: '0.03em',
+                                          }}
+                                        >
+                                          {method.accountNumber}
+                                        </strong>
+                                      </div>
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          handleCopy(method.accountNumber!, 'accountNumber')
+                                        }
+                                        style={{
+                                          display: 'inline-flex',
+                                          alignItems: 'center',
+                                          gap: '4px',
+                                          padding: '5px 10px',
+                                          borderRadius: '6px',
+                                          border: '1px solid #cbd5e1',
+                                          background: '#fff',
+                                          fontSize: '12px',
+                                          fontWeight: 600,
+                                          color:
+                                            copiedField === 'accountNumber' ? '#16a34a' : '#475569',
+                                          cursor: 'pointer',
+                                        }}
+                                      >
+                                        {copiedField === 'accountNumber' ? (
+                                          <Check size={14} />
+                                        ) : (
+                                          <Copy size={14} />
+                                        )}
+                                        {copiedField === 'accountNumber' ? 'Copied!' : 'Copy'}
+                                      </button>
+                                    </div>
+                                  )}
+                                </div>
+                              </div>
+                            )}
+
+                            {/* Screenshot Upload Dropzone (Strictly Required) */}
+                            <div id="receipt-upload-box" style={{ marginTop: '16px' }}>
+                              <div
+                                style={{
+                                  display: 'flex',
+                                  alignItems: 'center',
+                                  justifyContent: 'space-between',
+                                  marginBottom: '8px',
+                                  flexWrap: 'wrap',
+                                  gap: '6px',
+                                }}
+                              >
+                                <label
+                                  style={{
+                                    display: 'block',
+                                    fontSize: '13px',
+                                    fontWeight: 700,
+                                    color: receiptError ? '#dc2626' : '#166534',
+                                  }}
+                                >
+                                  Payment Screenshot / Receipt{' '}
+                                  <span style={{ color: '#dc2626' }}>* (Required)</span>
+                                </label>
+                                <span
+                                  style={{
+                                    fontSize: '11px',
+                                    fontWeight: 700,
+                                    background: receiptError ? '#fee2e2' : '#dcfce7',
+                                    color: receiptError ? '#dc2626' : '#15803d',
+                                    padding: '2px 8px',
+                                    borderRadius: '12px',
+                                    border: receiptError
+                                      ? '1px solid #fca5a5'
+                                      : '1px solid #bbf7d0',
+                                  }}
+                                >
+                                  {receiptError ? '⚠️ Receipt Missing' : `Required for ${method.label}`}
+                                </span>
+                              </div>
+
+                              <input
+                                ref={fileInputRef}
+                                type="file"
+                                accept="image/*"
+                                onChange={handleFileChange}
+                                style={{ display: 'none' }}
+                              />
+
+                              {!receiptPreview ? (
+                                <div
+                                  onClick={() => fileInputRef.current?.click()}
+                                  style={{
+                                    border: receiptError
+                                      ? '2px dashed #ef4444'
+                                      : '2px dashed #86efac',
+                                    borderRadius: '12px',
+                                    padding: '22px 16px',
+                                    textAlign: 'center',
+                                    background: receiptError ? '#fef2f2' : '#ffffff',
+                                    cursor: 'pointer',
+                                    transition: 'all 0.2s',
+                                  }}
+                                >
+                                  <div
+                                    style={{
+                                      width: '44px',
+                                      height: '44px',
+                                      borderRadius: '50%',
+                                      background: receiptError ? '#fee2e2' : '#dcfce7',
+                                      color: receiptError ? '#dc2626' : '#16a34a',
+                                      display: 'inline-flex',
+                                      alignItems: 'center',
+                                      justifyContent: 'center',
+                                      marginBottom: '8px',
+                                    }}
+                                  >
+                                    <Upload size={22} style={{ margin: 'auto' }} />
+                                  </div>
+                                  <div
+                                    style={{
+                                      fontSize: '14px',
+                                      fontWeight: 700,
+                                      color: receiptError ? '#991b1b' : '#0f172a',
+                                    }}
+                                  >
+                                    Tap to attach payment screenshot{' '}
+                                    <span style={{ color: '#dc2626' }}>*</span>
+                                  </div>
+                                  <div
+                                    style={{
+                                      fontSize: '12px',
+                                      color: receiptError ? '#b91c1c' : '#64748b',
+                                      marginTop: '4px',
+                                    }}
+                                  >
+                                    PNG, JPG, WEBP, or HEIC (Max 8MB)
+                                  </div>
+                                </div>
+                              ) : (
+                                <div
+                                  style={{
+                                    background: '#ffffff',
+                                    border: '1px solid #bbf7d0',
+                                    borderRadius: '12px',
+                                    padding: '12px',
+                                    display: 'flex',
+                                    alignItems: 'center',
+                                    justifyContent: 'space-between',
+                                    gap: '12px',
+                                  }}
+                                >
+                                  <div
+                                    style={{
+                                      display: 'flex',
+                                      alignItems: 'center',
+                                      gap: '12px',
+                                      overflow: 'hidden',
+                                    }}
+                                  >
+                                    <img
+                                      src={receiptPreview}
+                                      alt="Receipt preview"
+                                      style={{
+                                        width: '56px',
+                                        height: '56px',
+                                        objectFit: 'cover',
+                                        borderRadius: '8px',
+                                        border: '1px solid #e2e8f0',
+                                        flexShrink: 0,
+                                      }}
+                                    />
+                                    <div style={{ minWidth: 0 }}>
+                                      <div
+                                        style={{
+                                          fontSize: '13px',
+                                          fontWeight: 700,
+                                          color: '#0f172a',
+                                          whiteSpace: 'nowrap',
+                                          overflow: 'hidden',
+                                          textOverflow: 'ellipsis',
+                                        }}
+                                      >
+                                        {receiptFile?.name || 'receipt-screenshot.jpg'}
+                                      </div>
+                                      <div
+                                        style={{
+                                          fontSize: '11px',
+                                          marginTop: '2px',
+                                          color: '#16a34a',
+                                          fontWeight: 600,
+                                          display: 'inline-flex',
+                                          alignItems: 'center',
+                                          gap: '3px',
+                                        }}
+                                      >
+                                        <Check size={12} /> Ready to upload with order
+                                      </div>
+                                    </div>
+                                  </div>
+                                  <button
+                                    type="button"
+                                    onClick={handleRemoveReceipt}
+                                    title="Remove screenshot"
+                                    style={{
+                                      background: '#fee2e2',
+                                      border: 'none',
+                                      color: '#dc2626',
+                                      width: '32px',
+                                      height: '32px',
+                                      borderRadius: '50%',
+                                      display: 'flex',
+                                      alignItems: 'center',
+                                      justifyContent: 'center',
+                                      cursor: 'pointer',
+                                      flexShrink: 0,
+                                    }}
+                                  >
+                                    <X size={16} />
+                                  </button>
+                                </div>
+                              )}
+
+                              {receiptError && (
+                                <p
+                                  style={{
+                                    color: '#dc2626',
+                                    fontSize: '12px',
+                                    fontWeight: 600,
+                                    marginTop: '6px',
+                                  }}
+                                >
+                                  {receiptError}
+                                </p>
+                              )}
+                            </div>
+                          </div>
+                        )}
                       </div>
-                    )}
-                  </div>
-
-                  {/* OPTION 2: Cash on Delivery (COD - Rs. 200 delivery) */}
-                  <div 
-                    onClick={() => setPaymentMethod('cod')}
-                    style={{
-                      borderRadius: '14px',
-                      border: paymentMethod === 'cod' ? '2px solid var(--accent)' : '1px solid var(--border)',
-                      background: paymentMethod === 'cod' ? 'var(--accent-light)' : '#fafafa',
-                      padding: '16px',
-                      cursor: 'pointer',
-                      transition: 'all 0.2s ease',
-                    }}
-                  >
-                    <div style={{ display: 'flex', alignItems: 'flex-start', gap: '12px' }}>
-                      <div style={{
-                        width: '20px',
-                        height: '20px',
-                        borderRadius: '50%',
-                        border: paymentMethod === 'cod' ? '6px solid var(--accent)' : '2px solid #cbd5e1',
-                        background: '#fff',
-                        marginTop: '3px',
-                        flexShrink: 0,
-                      }} />
-
-                      <div style={{ flex: 1 }}>
-                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '6px' }}>
-                          <span style={{ fontWeight: 700, fontSize: '15px', color: 'var(--text)' }}>
-                            Cash on Delivery (COD)
-                          </span>
-                          <span style={{
-                            fontSize: '11px',
-                            fontWeight: 700,
-                            background: '#e2e8f0',
-                            color: '#475569',
-                            padding: '3px 9px',
-                            borderRadius: '20px',
-                            textTransform: 'uppercase',
-                          }}>
-                            Delivery Fee: Rs. 200
-                          </span>
-                        </div>
-                        <p style={{ fontSize: '13px', color: 'var(--text-muted)', marginTop: '4px', lineHeight: 1.4 }}>
-                          Pay with cash when courier delivers your package to your doorstep. Open parcel allowed before paying.
-                        </p>
-                      </div>
-                    </div>
-                  </div>
-
+                    );
+                  })}
                 </div>
               </div>
 
@@ -1232,27 +1335,33 @@ export default function CheckoutClient({ product }: CheckoutClientProps) {
                     fontSize: '16px',
                     fontWeight: 700,
                     letterSpacing: '0.02em',
-                    boxShadow: paymentMethod === 'bank_transfer'
-                      ? '0 8px 24px rgba(22, 163, 74, 0.3)'
-                      : '0 8px 24px rgba(95, 143, 110, 0.3)',
-                    cursor: (isSubmitting || isUploadingReceipt) ? 'not-allowed' : 'pointer',
-                    opacity: (isSubmitting || isUploadingReceipt) ? 0.8 : 1,
-                    background: paymentMethod === 'bank_transfer' ? '#16a34a' : undefined,
-                    borderColor: paymentMethod === 'bank_transfer' ? '#16a34a' : undefined,
+                    boxShadow:
+                      paymentMethod !== 'cod'
+                        ? '0 8px 24px rgba(22, 163, 74, 0.3)'
+                        : '0 8px 24px rgba(95, 143, 110, 0.3)',
+                    cursor: isSubmitting || isUploadingReceipt ? 'not-allowed' : 'pointer',
+                    opacity: isSubmitting || isUploadingReceipt ? 0.8 : 1,
+                    background: paymentMethod !== 'cod' ? '#16a34a' : undefined,
+                    borderColor: paymentMethod !== 'cod' ? '#16a34a' : undefined,
                   }}
                 >
                   {isSubmitting ? (
                     <span>Placing Your Order...</span>
-                  ) : isUploadingReceipt ? (
-                    <span>Uploading Screenshot...</span>
-                  ) : paymentMethod === 'bank_transfer' ? (
-                    !receiptFile && !uploadedReceiptUrl ? (
-                      <span>📸 Attach Receipt to Complete Order — Rs. {totalAmount.toLocaleString()}</span>
+                  ) : paymentMethod !== 'cod' ? (
+                    !receiptFile ? (
+                      <span>
+                        📸 Attach Receipt to Complete Order — Rs. {totalAmount.toLocaleString()}
+                      </span>
                     ) : (
-                      <span>✓ Complete Order (Bank Transfer) — Rs. {totalAmount.toLocaleString()}</span>
+                      <span>
+                        ✓ Complete Order ({selectedMethod?.label}) — Rs.{' '}
+                        {totalAmount.toLocaleString()}
+                      </span>
                     )
                   ) : (
-                    <span>Place Order (Cash on Delivery) — Rs. {totalAmount.toLocaleString()}</span>
+                    <span>
+                      Place Order (Cash on Delivery) — Rs. {totalAmount.toLocaleString()}
+                    </span>
                   )}
                 </button>
 
@@ -1406,7 +1515,7 @@ export default function CheckoutClient({ product }: CheckoutClientProps) {
                             )}
                           </div>
                           <div style={{ fontWeight: 700, fontSize: '14px', color: 'var(--text)' }}>
-                            {formatPrice(v.price)}
+                            {formatPKR(v.price)}
                           </div>
                         </button>
                       );
@@ -1487,23 +1596,9 @@ export default function CheckoutClient({ product }: CheckoutClientProps) {
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', color: 'var(--text-muted)' }}>
                   <span>Delivery Fee</span>
                   <div style={{ textAlign: 'right' }}>
-                    <span style={{ color: paymentMethod === 'bank_transfer' ? '#16a34a' : 'var(--text)', fontWeight: 600 }}>
-                      Rs. {shippingCost}
+                    <span style={{ color: shippingCost === 0 || paymentMethod !== 'cod' ? '#16a34a' : 'var(--text)', fontWeight: 600 }}>
+                      {shippingCost === 0 ? 'FREE' : `Rs. ${shippingCost}`}
                     </span>
-                    {paymentMethod === 'bank_transfer' ? (
-                      <span style={{
-                        display: 'inline-block',
-                        marginLeft: '6px',
-                        fontSize: '11px',
-                        fontWeight: 700,
-                        background: '#dcfce7',
-                        color: '#15803d',
-                        padding: '1px 6px',
-                        borderRadius: '10px',
-                      }}>
-                        Save Rs. 120
-                      </span>
-                    ) : null}
                   </div>
                 </div>
 
@@ -1517,8 +1612,8 @@ export default function CheckoutClient({ product }: CheckoutClientProps) {
                   paddingTop: '14px',
                   marginTop: '4px',
                 }}>
-                  <span>Total ({paymentMethod === 'bank_transfer' ? 'Bank Transfer' : 'Cash on Delivery'})</span>
-                  <span style={{ color: paymentMethod === 'bank_transfer' ? '#16a34a' : 'var(--text)' }}>
+                  <span>Total ({selectedMethod?.label || 'Cash on Delivery'})</span>
+                  <span style={{ color: paymentMethod !== 'cod' ? '#16a34a' : 'var(--text)' }}>
                     Rs. {totalAmount.toLocaleString()}
                   </span>
                 </div>
